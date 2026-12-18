@@ -1,0 +1,22 @@
+[
+ {
+  "key": "lab_hba1c",
+  "description": "HbA1c value if written on the form, digits only",
+  "kind": "read",
+  "required": false,
+  "min": 3,
+  "max": 20,
+  "learn": false
+ },
+ {
+  "key": "signature_name",
+  "description": "Doctor name printed or written next to the signature",
+  "kind": "read",
+  "free_text": true
+ },
+ {
+  "key": "fitness_status",
+  "description": "Fit / Unfit decided by the doctor later",
+  "kind": "manual"
+ }
+]

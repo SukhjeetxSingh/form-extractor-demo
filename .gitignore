@@ -1,0 +1,15 @@
+work/
+*.xlsx
+*.csv
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.zip
+.env
+__pycache__/
+*.pyc
+.pytest_cache/
+*.pdf
+*.xls
+.ipynb_checkpoints/
