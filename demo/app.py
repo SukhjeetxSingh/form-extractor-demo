@@ -1,29 +1,53 @@
 import io
 import os
+import re
 import sys
-import random
+import json
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
 
 import pandas as pd
 import streamlit as st
 from openpyxl.styles import PatternFill
 
 from formx import core
-from synth import make_form
 
+SAMPLES = os.path.join(HERE, "samples")
 st.set_page_config(page_title="Medical Form Extractor - Demo", layout="wide")
 st.title("Medical form extractor - demo")
-st.warning(
-    "DEMO MODE: every form below is a synthetic, computer-drawn imitation of messy handwriting with fictional "
-    "people. No vision model runs in this public app and it accepts no uploads. The real pipeline (Qwen3-VL 8B on a "
-    "Colab GPU) is run privately on authorised records. Values shown are the data each sample form was drawn from."
-)
 
-FIRST = ["Rahul", "Anita", "Suresh", "Meena", "Imran", "Kavita", "Deepak", "Farida", "Mahesh", "Pooja", "Vikram", "Sunita"]
-LAST = ["Verma", "Patel", "Nair", "Sharma", "Khan", "Joshi", "Singh", "Desai", "Rao", "Mehta", "Gupta", "Iyer"]
-NOTES = ["NAD", "N.A.D", "N A D", "Wt high", "advised diet", "BP high - review", "Fit", "K/C/O DM", "-"]
+
+@st.cache_data
+def load():
+    truth = json.load(open(os.path.join(SAMPLES, "truth.json"), encoding="utf-8"))
+    res_path = os.path.join(HERE, "results.json")
+    results = json.load(open(res_path, encoding="utf-8")) if os.path.exists(res_path) else None
+    return truth, results
+
+
+truth, results = load()
+by_form = {}
+for r in results or []:
+    m = re.search(r"form_(\d+)\.png", str(r.get("source_file", "")))
+    if m:
+        by_form[int(m.group(1))] = r
+REAL = bool(by_form)
+
+if REAL:
+    st.info(
+        "Every input here is a synthetic, computer-drawn imitation of messy handwriting with fictional people. "
+        "The output column is the real result of the Qwen3-VL vision model run once on a Colab T4 GPU. The app itself "
+        "runs no model and accepts no uploads. Mistakes are left in on purpose."
+    )
+else:
+    st.warning("Demo mode: no model results are bundled yet, so the output shown is the data each synthetic form was drawn from.")
+
+
+def norm(x):
+    s = re.sub(r"[^a-z0-9?]", "", str(x or "").lower())
+    return {"nad": "noabnormalitydetected", "n": "normal"}.get(s, s)
 
 
 def num(x):
@@ -31,43 +55,6 @@ def num(x):
         return float(x)
     except (TypeError, ValueError):
         return None
-
-
-@st.cache_data
-def build_samples(n=12, seed=11):
-    rnd = random.Random(seed)
-    rows = []
-    for i in range(n):
-        h = rnd.randint(150, 182)
-        w = rnd.randint(52, 108)
-        sex = rnd.choice(["M", "F"])
-        name = f"{rnd.choice(FIRST)} {rnd.choice(LAST)}"
-        v = {
-            "sr_no": str(i + 1), "name": name, "ec_no": f"2000{rnd.randint(100, 9999):04d}",
-            "exam_date": "15/12/2026", "dob": f"{rnd.randint(1, 28):02d}.{rnd.randint(1, 12):02d}.{rnd.randint(1965, 1999)}",
-            "age": str(rnd.randint(27, 60)), "sex": sex, "height_cm": str(h), "weight_kg": str(w),
-            "bp": f"{rnd.randint(104, 162)}/{rnd.randint(68, 102)}", "pulse": str(rnd.randint(62, 96)),
-            "spo2": str(rnd.randint(96, 99)), "bmi": str(round(w / (h / 100) ** 2)),
-            "cvs": rnd.choice(["NAD", "N.A.D", "N A D"]), "ecg": rnd.choice(["N", "Normal"]),
-            "respiratory": "NAD", "remarks": rnd.choice(NOTES), "signature_present": True,
-        }
-        if i % 5 == 2:
-            v["weight_kg"] = str(w + 41)
-        if i % 6 == 4:
-            v["pulse"] = ""
-        if i == 8:
-            v["name"] = "Su?il Rao"
-        if i == 10:
-            v["bp"] = "1?0/90"
-        rows.append(v)
-    return rows
-
-
-@st.cache_data
-def form_png(i):
-    buf = io.BytesIO()
-    make_form(build_samples()[i], seed=100 + i).save(buf, "PNG")
-    return buf.getvalue()
 
 
 def check(row):
@@ -99,7 +86,77 @@ def check(row):
     return "; ".join(reasons), cells
 
 
-def to_excel(df, flags):
+def output_for(i):
+    if REAL:
+        r = by_form.get(i + 1)
+        if r and r.get("status") == "ok":
+            return {k: ("" if v is None else str(v)) for k, v in (r.get("values") or {}).items()}
+        return None
+    return {k: str(v) for k, v in truth[i].items()}
+
+
+outs = [output_for(i) for i in range(len(truth))]
+fields = [k for k in core.FIELDS if any(k in t for t in truth)]
+cmp_keys = [k for k in fields if k not in ("signature_present",)]
+flags, reasons, wrong = [], [], []
+correct = total = 0
+for i, t in enumerate(truth):
+    o = outs[i]
+    if o is None:
+        flags.append({"read"}), reasons.append("model could not read this page"), wrong.append(set())
+        continue
+    rs, cs = check(o)
+    flags.append(cs), reasons.append(rs)
+    wr = {k for k in cmp_keys if t.get(k) and norm(o.get(k)) != norm(t.get(k))}
+    wrong.append(wr)
+    total += sum(1 for k in cmp_keys if t.get(k))
+    correct += sum(1 for k in cmp_keys if t.get(k)) - len(wr)
+
+tab_demo, tab_all, tab_schema, tab_about = st.tabs(["Input vs output", "All forms", "Field schema", "How it works"])
+
+with tab_demo:
+    i = st.selectbox("Choose a sample form", range(len(truth)),
+                     format_func=lambda k: f"Form {k + 1}" + ("  (flagged)" if flags[k] else ""))
+    left, right = st.columns([3, 2])
+    img_path = os.path.join(SAMPLES, f"form_{i + 1:02d}.png")
+    with left:
+        st.subheader("Input: messy handwritten form")
+        st.image(img_path, use_container_width=True)
+        with open(img_path, "rb") as f:
+            st.download_button("Download this sample form (PNG)", f.read(), f"sample_form_{i + 1}.png", "image/png")
+    with right:
+        st.subheader("Output: extracted row")
+        o = outs[i] or {}
+        rows = [{"field": k, "model output": o.get(k, ""), "what was written": str(truth[i].get(k, "") or "")} for k in cmp_keys]
+        out = pd.DataFrame(rows)
+
+        def sty(r):
+            c = ""
+            if r["field"] in flags[i]:
+                c = "background-color: #ff7c80"
+            elif r["field"] in wrong[i]:
+                c = "background-color: #ffd89b"
+            return [c] * 3
+        st.dataframe(out.style.apply(sty, axis=1), use_container_width=True, height=520, hide_index=True)
+        st.caption("Red = flagged for human check. Orange = the model's value differs from what was written.")
+        if reasons[i]:
+            st.error("Flagged for human check: " + reasons[i])
+        else:
+            st.success("No flags raised: row is likely correct.")
+
+with tab_all:
+    c1, c2, c3 = st.columns(3)
+    c1.metric("Forms", len(truth))
+    c2.metric("Flagged for human check", sum(1 for f in flags if f))
+    if REAL and total:
+        c3.metric("Field accuracy vs what was written", f"{100 * correct / total:.1f}%")
+    df = pd.DataFrame([{k: (outs[i] or {}).get(k, "") for k in fields} for i in range(len(truth))])
+    df["flag_reason"] = reasons
+
+    def style(row):
+        cells = flags[row.name]
+        return ["background-color: #ff7c80" if c in cells else ("background-color: #ffc7ce" if cells else "") for c in df.columns]
+    st.dataframe(df.style.apply(style, axis=1), use_container_width=True, height=420)
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as xw:
         df.to_excel(xw, sheet_name="Data", index=False)
@@ -113,48 +170,7 @@ def to_excel(df, flags):
                 for k in cells:
                     if k in cols:
                         ws.cell(row=i + 2, column=cols.index(k) + 1).fill = dark
-    return buf.getvalue()
-
-
-samples = build_samples()
-cols = [c for c in core.FIELDS if any(c in s for s in samples)]
-df = pd.DataFrame([{c: s.get(c) for c in cols} for s in samples])
-results = [check(s) for s in samples]
-df["flag_reason"] = [r[0] for r in results]
-flags = [r[1] for r in results]
-
-tab_demo, tab_all, tab_schema, tab_about = st.tabs(["Input vs output", "All forms", "Field schema", "How it works"])
-
-with tab_demo:
-    i = st.selectbox("Choose a sample form", range(len(samples)),
-                     format_func=lambda k: f"Form {k + 1}" + ("  (flagged)" if flags[k] else ""))
-    left, right = st.columns([3, 2])
-    with left:
-        st.subheader("Input: messy handwritten form")
-        st.image(form_png(i), use_container_width=True)
-        st.download_button("Download this sample form (PNG)", form_png(i), f"sample_form_{i + 1}.png", "image/png")
-    with right:
-        st.subheader("Output: extracted row")
-        rec = {c: samples[i].get(c) for c in cols}
-        out = pd.DataFrame({"field": list(rec), "value": [("" if v is None else str(v)) for v in rec.values()]})
-        bad = flags[i]
-        st.dataframe(out.style.apply(lambda r: ["background-color: #ff7c80" if r["field"] in bad else ""] * 2, axis=1),
-                     use_container_width=True, height=520, hide_index=True)
-        if results[i][0]:
-            st.error("Flagged for human check: " + results[i][0])
-        else:
-            st.success("No flags raised: row is likely correct (still spot-check a sample).")
-
-with tab_all:
-    def style(row):
-        cells = flags[row.name]
-        return ["background-color: #ff7c80" if c in cells else ("background-color: #ffc7ce" if cells else "") for c in df.columns]
-    c1, c2 = st.columns(2)
-    c1.metric("Forms read", len(df))
-    c2.metric("Flagged for human check", sum(1 for f in flags if f))
-    st.dataframe(df.style.apply(style, axis=1), use_container_width=True, height=420)
-    st.caption("Light red = row needs a human check. Darker red = the cells that caused the flag.")
-    st.download_button("Download sample Excel", to_excel(df, flags), "sample_review.xlsx",
+    st.download_button("Download review Excel", buf.getvalue(), "sample_review.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
 with tab_schema:
@@ -167,9 +183,9 @@ with tab_about:
 **Real pipeline (private):** photos or scanned PDFs go in, a Qwen3-VL 8B model reads each page on a free Colab T4,
 and one Excel row per form comes out with confidence-based flags.
 
-**What this demo shows:** a synthetic handwritten-style input next to the structured output, the review colouring and
-cross-checks (BMI vs height/weight, BP range, EC number format, missing required fields, unreadable `?` characters),
-and the Excel export.
+**This demo:** 12 synthetic forms were drawn with random handwriting-style jitter and run through that pipeline once.
+The app compares the model output with what was written and applies the same kind of cross-checks (BMI vs height/weight,
+BP range, EC number format, missing required fields, unreadable `?` characters).
 
 **Learning loop:** corrected Excel files are compared with the model's original values; repeated misreads become
 automatic fixes and common wording is added to the prompt. No names, EC numbers or photos are stored.
