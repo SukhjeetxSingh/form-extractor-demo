@@ -2,6 +2,7 @@ import io
 import os
 import re
 import sys
+import glob
 import json
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -13,27 +14,63 @@ import streamlit as st
 from openpyxl.styles import PatternFill
 
 from formx import core
+from make_samples import build_samples
+from synth import make_form
 
 SAMPLES = os.path.join(HERE, "samples")
+IMG_EXT = (".png", ".jpg", ".jpeg")
+NUM_IN_NAME = re.compile(r"form_(\d+)", re.I)
+RESULT_NAME = re.compile(r"form_(\d+)\.(?:png|jpe?g)$", re.I)
+
 st.set_page_config(page_title="Medical Form Extractor - Demo", layout="wide")
 st.title("Medical form extractor - demo")
 
 
+def find_images():
+    """Map form number -> image path. Accepts form_01.png, xyz_form_3.jpg, anything containing form_<number>."""
+    found = {}
+    for p in sorted(glob.glob(os.path.join(SAMPLES, "*"))):
+        name = os.path.basename(p)
+        if not name.lower().endswith(IMG_EXT):
+            continue
+        m = NUM_IN_NAME.search(name)
+        if not m:
+            continue
+        n = int(m.group(1))
+        exact = re.fullmatch(r"form_\d+\.\w+", name, re.I) is not None
+        if n not in found or exact:
+            found[n] = p
+    return found
+
+
 @st.cache_data
 def load():
-    truth = json.load(open(os.path.join(SAMPLES, "truth.json"), encoding="utf-8"))
-    res_path = os.path.join(HERE, "results.json")
-    results = json.load(open(res_path, encoding="utf-8")) if os.path.exists(res_path) else None
+    tp = os.path.join(SAMPLES, "truth.json")
+    truth = json.load(open(tp, encoding="utf-8")) if os.path.exists(tp) else build_samples()
+    rp = os.path.join(HERE, "results.json")
+    results = json.load(open(rp, encoding="utf-8")) if os.path.exists(rp) else None
     return truth, results
 
 
 truth, results = load()
+images = find_images()
+
 by_form = {}
 for r in results or []:
-    m = re.search(r"form_(\d+)\.png", str(r.get("source_file", "")))
+    m = RESULT_NAME.search(str(r.get("source_file", "")))
     if m:
         by_form[int(m.group(1))] = r
 REAL = bool(by_form)
+
+
+@st.cache_data
+def image_bytes(i, path):
+    if path and os.path.exists(path):
+        return open(path, "rb").read()
+    buf = io.BytesIO()
+    make_form(truth[i], seed=100 + i).save(buf, "PNG")
+    return buf.getvalue()
+
 
 if REAL:
     st.info(
@@ -43,6 +80,8 @@ if REAL:
     )
 else:
     st.warning("Demo mode: no model results are bundled yet, so the output shown is the data each synthetic form was drawn from.")
+if len(images) < len(truth):
+    st.caption("Some sample images are not in the repo, so plain-font versions are drawn on the fly.")
 
 
 def norm(x):
@@ -97,20 +136,24 @@ def output_for(i):
 
 outs = [output_for(i) for i in range(len(truth))]
 fields = [k for k in core.FIELDS if any(k in t for t in truth)]
-cmp_keys = [k for k in fields if k not in ("signature_present",)]
+cmp_keys = [k for k in fields if k != "signature_present"]
 flags, reasons, wrong = [], [], []
 correct = total = 0
 for i, t in enumerate(truth):
     o = outs[i]
     if o is None:
-        flags.append({"read"}), reasons.append("model could not read this page"), wrong.append(set())
+        flags.append({"read"})
+        reasons.append("model could not read this page")
+        wrong.append(set())
         continue
     rs, cs = check(o)
-    flags.append(cs), reasons.append(rs)
+    flags.append(cs)
+    reasons.append(rs)
     wr = {k for k in cmp_keys if t.get(k) and norm(o.get(k)) != norm(t.get(k))}
     wrong.append(wr)
-    total += sum(1 for k in cmp_keys if t.get(k))
-    correct += sum(1 for k in cmp_keys if t.get(k)) - len(wr)
+    n_fields = sum(1 for k in cmp_keys if t.get(k))
+    total += n_fields
+    correct += n_fields - len(wr)
 
 tab_demo, tab_all, tab_schema, tab_about = st.tabs(["Input vs output", "All forms", "Field schema", "How it works"])
 
@@ -118,12 +161,14 @@ with tab_demo:
     i = st.selectbox("Choose a sample form", range(len(truth)),
                      format_func=lambda k: f"Form {k + 1}" + ("  (flagged)" if flags[k] else ""))
     left, right = st.columns([3, 2])
-    img_path = os.path.join(SAMPLES, f"form_{i + 1:02d}.png")
+    img_path = images.get(i + 1)
+    img = image_bytes(i, img_path)
+    ext = os.path.splitext(img_path)[1].lower() if img_path else ".png"
     with left:
         st.subheader("Input: messy handwritten form")
-        st.image(img_path, use_container_width=True)
-        with open(img_path, "rb") as f:
-            st.download_button("Download this sample form (PNG)", f.read(), f"sample_form_{i + 1}.png", "image/png")
+        st.image(img, use_container_width=True)
+        st.download_button("Download this sample form", img, f"sample_form_{i + 1}{ext}",
+                           "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png")
     with right:
         st.subheader("Output: extracted row")
         o = outs[i] or {}
@@ -150,7 +195,7 @@ with tab_all:
     c2.metric("Flagged for human check", sum(1 for f in flags if f))
     if REAL and total:
         c3.metric("Field accuracy vs what was written", f"{100 * correct / total:.1f}%")
-    df = pd.DataFrame([{k: (outs[i] or {}).get(k, "") for k in fields} for i in range(len(truth))])
+    df = pd.DataFrame([{k: (outs[j] or {}).get(k, "") for k in fields} for j in range(len(truth))])
     df["flag_reason"] = reasons
 
     def style(row):
@@ -163,13 +208,13 @@ with tab_all:
         ws = xw.sheets["Data"]
         light, dark = PatternFill("solid", fgColor="FFC7CE"), PatternFill("solid", fgColor="FF7C80")
         cols = list(df.columns)
-        for i, cells in enumerate(flags):
+        for j, cells in enumerate(flags):
             if cells:
-                for j in range(1, len(cols) + 1):
-                    ws.cell(row=i + 2, column=j).fill = light
+                for c in range(1, len(cols) + 1):
+                    ws.cell(row=j + 2, column=c).fill = light
                 for k in cells:
                     if k in cols:
-                        ws.cell(row=i + 2, column=cols.index(k) + 1).fill = dark
+                        ws.cell(row=j + 2, column=cols.index(k) + 1).fill = dark
     st.download_button("Download review Excel", buf.getvalue(), "sample_review.xlsx",
                        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
